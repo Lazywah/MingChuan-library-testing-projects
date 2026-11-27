@@ -256,6 +256,24 @@ class AdminTempUserCreate(BaseModel):
                              "EN: Password must be 8-20 characters (vendor rule)")
         return v
 
+    @field_validator("role")
+    @classmethod
+    def role_allowed(cls, v: Optional[str]) -> str:
+        """ZH: 身分只收四種，與批次匯入（admin.py 的 `_IMPORT_ROLES`）同一套。
+
+        ZH: 🔴 沒有 admin：管理權限另外勾（見管理端的人員彈窗），
+            不能從「開一個臨時帳號」這條路順手開出一個管理員。
+            v4.46 之前這裡不驗值，送什麼字串進來就寫進 users.role。
+        ZH: 沒送或空字串＝學生（與加這個選項之前的預設一致）。
+
+        @node job-scheduler/app/schemas.py::AdminTempUserCreate.role_allowed
+        """
+        v = (v or "").strip() or "student"
+        if v not in ("student", "teacher", "staff", "guest"):
+            raise ValueError("ZH: 身分只能是 student / teacher / staff / guest | "
+                             "EN: Role must be one of student / teacher / staff / guest")
+        return v
+
     @model_validator(mode="after")
     def myai_needs_email(self):
         """ZH: 要開通 MYAI 就一定要有真的信箱。

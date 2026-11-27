@@ -270,6 +270,15 @@
             + '<p class="footnote">' + esc(T('tmp_why',
                 '給校外人士、長官視察或其他例外用途。到期會自動停用，帳號與紀錄都留著。')) + '</p>'
             + field('t-user', T('tmp_user', '帳號名稱'), '')
+            // ZH: v4.46 身分（擁有者 2026-11-27）—— 原本一律開成學生。
+            //     四種與批次匯入同一套；沒有管理員（後端也擋），管理權限建好後在人員彈窗另外勾。
+            + '<label class="field"><span class="field__label" for="t-role">'
+            +   esc(T('tmp_role', '身分')) + '</span>'
+            + '<select class="field__input" id="t-role">'
+            + ['student', 'teacher', 'staff', 'guest'].map(function (r) {
+                return '<option value="' + r + '">' + esc(T('role_' + r, r)) + '</option>';
+            }).join('')
+            + '</select></label>'
             + field('t-why', T('tmp_purpose', '用途（必填）'), '')
             + '<p class="footnote">' + esc(T('tmp_purpose_hint',
                 '例如「教育部訪視 2026-09-03」。半年後看到一個沒有用途的帳號，沒有人敢刪它。')) + '</p>'
@@ -327,6 +336,7 @@
         var body = {
             username: $('t-user').value.trim(),
             purpose: $('t-why').value.trim(),
+            role: $('t-role').value,
         };
         // ZH: 永久就**完全不送** expires_on（送空字串會被當成填了但格式錯）。
         // ZH: 送日期字串本身，**不在前端換算成天數**。
