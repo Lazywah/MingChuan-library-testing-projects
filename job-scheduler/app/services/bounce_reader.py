@@ -306,6 +306,10 @@ def apply_bounce(db: Session, parsed: dict) -> int:
 # ==============================================================================
 # IMAP 掃描
 # ==============================================================================
+# ZH: 單次 socket 操作的逾時（秒）。慢的信箱一次 fetch 也在幾秒內，30 秒是「確定卡住了」。
+IMAP_TIMEOUT_SECONDS = 30
+
+
 def scan_bounces(db: Session, max_messages: int = 200) -> dict:
     """
     ZH: 連上寄件信箱，讀游標之後的新信，解析退信並回填 email_log。
@@ -326,7 +330,10 @@ def scan_bounces(db: Session, max_messages: int = 200) -> dict:
 
     scanned = bounces = applied = 0
     try:
-        M = imaplib.IMAP4_SSL(cfg["host"], cfg["port"])
+        # ZH: 🔴 一定要有逾時（2026-12-10）。沒設的話信箱伺服器不回應時會**無限期等下去**；
+        #     timeout 設在 socket 上，之後的 login／select／fetch 也都受它約束。
+        #     2026-12-10 凌晨一輪掃描卡了 4 分鐘 —— 當時它還跑在事件迴圈上，整個後端跟著停。
+        M = imaplib.IMAP4_SSL(cfg["host"], cfg["port"], timeout=IMAP_TIMEOUT_SECONDS)
     except Exception as e:  # noqa: BLE001
         raise BounceReaderError(f"IMAP 連線失敗（{cfg['host']}:{cfg['port']}）：{e}")
     try:

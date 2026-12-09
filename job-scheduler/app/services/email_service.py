@@ -44,6 +44,9 @@ _RESERVED_DOMAINS = {"example.com", "example.net", "example.org", "example.edu",
                      "localhost", "test", "invalid", "example"}
 _RESERVED_TLDS = (".test", ".example", ".invalid", ".localhost")
 
+# ZH: SMTP 單次 socket 操作的逾時（秒）。正常寄一封信在幾秒內，30 秒是「確定卡住了」。
+SMTP_TIMEOUT_SECONDS = 30
+
 
 def is_undeliverable_by_spec(to_email: str) -> bool:
     """ZH: 收件網域是否為規範保留（必定退信）。
@@ -184,10 +187,12 @@ def send_email(to_email, subject: str, html_content: str,
         #     被擋的網路把 .env 的 SMTP_PORT 改 465 即可，不用動程式。
         # EN: Port 465 = implicit SSL. Campus networks that kill STARTTLS
         #     upgrades on 587 (measured 2026-08-30) can switch SMTP_PORT to 465.
+        # ZH: 逾時（2026-12-10）—— 沒設時郵件伺服器不回應就無限期等。
+        #     寄信有些呼叫點在事件迴圈上（例如背景迴圈的 _alert），卡住就是整個後端停擺。
         if int(cfg["port"]) == 465:
-            server = smtplib.SMTP_SSL(cfg["server"], cfg["port"])
+            server = smtplib.SMTP_SSL(cfg["server"], cfg["port"], timeout=SMTP_TIMEOUT_SECONDS)
         else:
-            server = smtplib.SMTP(cfg["server"], cfg["port"])
+            server = smtplib.SMTP(cfg["server"], cfg["port"], timeout=SMTP_TIMEOUT_SECONDS)
         try:
             server.ehlo()
             if int(cfg["port"]) != 465:

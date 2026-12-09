@@ -444,7 +444,10 @@ async def _bounce_scan_loop():
                 if minutes <= 0:
                     logger.debug("ZH: 退信回收已停用 (bounce_scan_minutes=0)")
                 else:
-                    res = bounce_reader.scan_bounces(db)
+                    # ZH: 🔴 阻塞式 IMAP —— 丟到執行緒（同 Alma 回填）。2026-12-10 凌晨
+                    #     直接在事件迴圈上跑的一輪卡了 4 分鐘，那段時間整個後端沒有回應
+                    #     （GPU 節點心跳連續逾時、日誌整整三分鐘空白）。
+                    res = await asyncio.to_thread(bounce_reader.scan_bounces, db)
                     if res["bounces"]:
                         logger.info(f"ZH: 退信回收: {res}")
                     sleep_s = minutes * 60
@@ -454,10 +457,11 @@ async def _bounce_scan_loop():
             logger.warning(f"ZH: 退信回收未執行（設定或連線問題）: {e}")
             # ZH: 這條是「沒設定或連不上」,不是程式壞了 —— 但結果一樣是
             #     **退信全部收不到而畫面上一切正常**,所以照樣要讓人知道。
-            _alert("bounce_scan", "退信回收未執行 | Bounce scan did not run", str(e))
+            # ZH: 告警是同步 SMTP，也丟執行緒 —— 信箱連不上時郵件伺服器多半也慢。
+            await asyncio.to_thread(_alert, "bounce_scan", "退信回收未執行 | Bounce scan did not run", str(e))
         except Exception as e:  # noqa: BLE001
             logger.warning(f"ZH: 退信回收錯誤（略過本輪）: {e}")
-            _alert("bounce_scan", "退信回收發生錯誤 | Bounce scan error", str(e))
+            await asyncio.to_thread(_alert, "bounce_scan", "退信回收發生錯誤 | Bounce scan error", str(e))
         try:
             await asyncio.sleep(sleep_s)
         except asyncio.CancelledError:

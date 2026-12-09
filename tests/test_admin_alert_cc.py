@@ -54,7 +54,7 @@ def smtp(monkeypatch, log_to_test_db):
     sent = {}
 
     class FakeSMTP:
-        def __init__(self, host, port):
+        def __init__(self, host, port, **kw):
             sent["host"] = host
 
         def ehlo(self):
