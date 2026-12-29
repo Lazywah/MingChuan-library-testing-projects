@@ -140,7 +140,8 @@ _REAL_PREVIEW = (
 
 
 def test_form_action_is_the_confirm_form_not_the_search_form():
-    assert M._reclaim_form_action(_REAL_PREVIEW) == M.GET_CREDIT_CONFIRM_PATH
+    action, _ = M._confirm_form(_REAL_PREVIEW, M.GET_CREDIT_CHECK_PATH)
+    assert action == M.GET_CREDIT_CONFIRM_PATH
 
 
 def test_confirm_path_is_info_not_result():
@@ -175,8 +176,9 @@ async def test_unexpected_form_action_stops_before_phase_two(monkeypatch, page):
 
 
 @pytest.mark.asyncio
-async def test_matching_form_action_goes_to_the_confirm_path(monkeypatch):
+async def test_matching_form_action_goes_to_the_confirm_path(monkeypatch, vendor_balances):
     """ZH: 對得上才送第二段，而且送往 GET_CREDIT_CONFIRM_PATH。"""
+    vendor_balances({"a@x.com": 100}, {"a@x.com": 0})
     posted = []
 
     class _Client:

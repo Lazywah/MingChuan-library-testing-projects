@@ -28,14 +28,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
 from app.services import myai_sync as M  # noqa: E402
 
 
-TWO_ROWS = [{"emails": "a@example.com", "transferPoints": "1", "remarks": "r"},
-            {"emails": "b@example.com", "transferPoints": "2", "remarks": "r"}]
-FIELDS = ("emails", "transferPoints", "remarks")
+TWO_ROWS = [("emails[]", "a@example.com"), ("transferPoints[]", "1"), ("remarks[]", "r"),
+            ("emails[]", "b@example.com"), ("transferPoints[]", "2"), ("remarks[]", "r")]
 
 
 def test_urlencoded_keeps_repeated_keys():
     """ZH: 一列一組 `emails[]` —— 重複的 key 不能被壓成一個。"""
-    body = M._urlencoded(TWO_ROWS, FIELDS)
+    body = M._urlencoded(TWO_ROWS)
     assert body.count("emails%5B%5D=") == 2
     assert "a%40example.com" in body and "b%40example.com" in body
 
@@ -59,7 +58,7 @@ def test_urlencoded_body_is_sendable_by_an_async_client():
                 transport=httpx.MockTransport(handler),
                 base_url="http://vendor.invalid") as c:
             return await c.post(
-                "/confirm", content=M._urlencoded(TWO_ROWS, FIELDS),
+                "/confirm", content=M._urlencoded(TWO_ROWS),
                 headers={"Content-Type": "application/x-www-form-urlencoded"})
 
     r = asyncio.run(go())

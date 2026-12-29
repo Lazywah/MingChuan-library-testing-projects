@@ -238,6 +238,24 @@ def repo_file(*parts):
     return p
 
 
+@pytest.fixture
+def vendor_balances(monkeypatch):
+    """ZH: 假的廠商餘額。用法：vendor_balances(送出前, 送出後) —— 第一次查回前者，之後都回後者。"""
+    from app.services import myai_sync
+
+    def use(before, after):
+        seen = []
+
+        async def fake():
+            seen.append(1)
+            return dict(before if len(seen) == 1 else after)
+
+        monkeypatch.setattr(myai_sync, "_vendor_balances", fake)
+        monkeypatch.setattr(myai_sync, "SETTLE_PAUSE_SECONDS", 0)
+        return seen
+    return use
+
+
 def make_user(db, username="testuser", email="test@example.com",
               password="password123", role="student"):
     """

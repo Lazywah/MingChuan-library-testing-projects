@@ -334,19 +334,21 @@ def test_transfer_aborts_when_the_pool_is_short(monkeypatch):
     assert len(calls) == 1, "餘額不足卻還是送出了確認"
 
 
-def test_transfer_proceeds_when_the_pool_is_enough(monkeypatch):
+def test_transfer_proceeds_when_the_pool_is_enough(monkeypatch, vendor_balances):
     """ZH: 陽性對照 —— 夠的時候要送得出去，否則上面那條等於恆真。"""
+    vendor_balances({"a@example.com": 0}, {"a@example.com": 100})
     calls = _stub(monkeypatch, TRANSFER_PREVIEW.format(pool="1,000"))
     res = asyncio.run(M.transfer_credit_batch(ONE_ROW, confirm_grant=True))
     assert res["granted"] is True
     assert len(calls) == 2
 
 
-def test_unreadable_pool_does_not_block_the_transfer(monkeypatch):
+def test_unreadable_pool_does_not_block_the_transfer(monkeypatch, vendor_balances):
     """
     ZH: 讀不到餘額（廠商改版型）→ 照送並在日誌講明，**不要當成餘額 0**。
         當成 0 的話每一次補點都會被擋下來，而那看起來像功能壞了。
     """
+    vendor_balances({"a@example.com": 0}, {"a@example.com": 100})
     calls = _stub(monkeypatch, NO_POOL_PREVIEW)
     res = asyncio.run(M.transfer_credit_batch(ONE_ROW, confirm_grant=True))
     assert res["granted"] is True

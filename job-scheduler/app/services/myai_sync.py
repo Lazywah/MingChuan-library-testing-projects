@@ -26,6 +26,8 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from urllib.parse import urlencode, urljoin
 
 import asyncio
 import httpx
@@ -969,9 +971,9 @@ def _echoed_rows(html: str, fields: tuple) -> list[dict]:
     return [{f: _html.unescape(cols[f][i]) for f in fields} for i in range(n)]
 
 
-def _urlencoded(rows: list[dict], fields: tuple) -> str:
+def _urlencoded(pairs: list) -> str:
     """
-    ZH: 把回吐的列組成表單 body（`emails[]=a&emails[]=b&…`）。
+    ZH: 把 (欄位名, 值) 清單組成表單 body（`emails[]=a&emails[]=b&…`）。
 
     ZH: 🔴 **為什麼不用 httpx 的 `data=`**：確認送出需要**重複的 key**
         （一列一組 `emails[]`），dict 裝不下，而 httpx 0.25 拿到
@@ -984,12 +986,161 @@ def _urlencoded(rows: list[dict], fields: tuple) -> str:
 
     @node job-scheduler/app/services/myai_sync.py::_urlencoded
     """
-    from urllib.parse import urlencode
-    pairs = []
-    for row in rows:
-        for f in fields:
-            pairs.append((f + "[]", row[f]))
     return urlencode(pairs)
+
+
+class _FormParser(HTMLParser):
+    """ZH: 收集頁面上每個 <form> 的 action 與「瀏覽器會送出」的 input。"""
+
+    def __init__(self):
+        super().__init__()
+        self.forms = []
+        self._open = False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form":
+            self.forms.append({"action": (a.get("action") or "").strip(), "pairs": []})
+            self._open = True
+        elif tag == "input" and self._open and a.get("name") and "disabled" not in a:
+            kind = (a.get("type") or "text").lower()
+            if kind in ("submit", "button", "image", "reset", "file"):
+                return
+            if kind in ("checkbox", "radio") and "checked" not in a:
+                return
+            self.forms[-1]["pairs"].append((a["name"], a.get("value") or ""))
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._open = False
+
+
+def _confirm_form(html: str, base: str) -> tuple:
+    """
+    ZH: 預覽頁上「確定」那個表單：回 (送往的絕對路徑, [(欄位名, 值), ...])。
+
+    ZH: 🔴 **表單裡有什麼就送回什麼**，跟瀏覽器一樣，不自己挑欄位。
+        2026-12 廠商在確認表單加了 `confirmToken` 與 `rows[]` 兩個隱藏欄位，
+        我們只送認得的三欄 —— 廠商不處理、卻照樣回 HTTP 200，
+        於是每一筆轉點都記成「完成」而實際上一點都沒動。
+
+    ZH: 找的是**含回吐欄位**（`name="xxx[]"`）的那個 form —— 頁首還有一個搜尋用的 form，
+        不能拿第一個就用。找不到就回 ("", [])，由呼叫端中止。
+
+    @node job-scheduler/app/services/myai_sync.py::_confirm_form
+    """
+    fp = _FormParser()
+    fp.feed(html)
+    for f in fp.forms:
+        if any(name.endswith("[]") for name, _ in f["pairs"]):
+            return (urljoin(base, f["action"]) if f["action"] else ""), f["pairs"]
+    return "", []
+
+
+def _confirm_body(html: str, check_path: str, confirm_path: str, nothing_done: str) -> str:
+    """ZH: 組出第二段的 body；表單送往的地方不是預期的那一支就中止。
+
+    ZH: `nothing_done` 是中止時要講清楚的那句話（例如「未轉出任何點數」）。
+
+    @node job-scheduler/app/services/myai_sync.py::_confirm_body
+    """
+    action, pairs = _confirm_form(html, check_path)
+    if action != confirm_path:
+        raise MyaiSyncError(
+            f"廠商預覽頁的確認表單送往「{action or '（找不到）'}」，"
+            f"不是預期的 {confirm_path} —— 已中止，{nothing_done}")
+    return _urlencoded(pairs)
+
+
+async def _confirm_once(path: str, referer: str, body: str, is_valid) -> str:
+    """
+    ZH: 送出會動到點數的第二段，**保證最多送一次**。回廠商回應的文字（給人查原因用）。
+
+    ZH: 🔴 `_session_request` 遇到連線逾時或登入失效會自動重送 —— 對查詢沒差，
+        對轉點就是發兩次。所以第二次進來直接拋錯。
+    ZH: 失敗不往外拋：點數到底動了沒有，由呼叫端用餘額判斷（見 _settle），
+        不是用這裡的回應判斷。
+
+    @node job-scheduler/app/services/myai_sync.py::_confirm_once
+    """
+    sent = []
+
+    async def _do(client):
+        """@node job-scheduler/app/services/myai_sync.py::_confirm_once.<nested>._do"""
+        if sent:
+            raise MyaiSyncError("第二段已經送過一次，不重送")
+        sent.append(1)
+        return await client.post(
+            path, content=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": referer})
+
+    try:
+        r = await _session_request(_do, is_valid)
+    except (MyaiSyncError, httpx.HTTPError) as e:
+        return f"（沒有正常回應：{str(e)[:150]}）"
+    text = re.sub(r"<(script|style)\b.*?</\1>", " ", r.text, flags=re.S | re.I)
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text)).strip()
+    return f"HTTP {r.status_code} {text[-300:]}"
+
+
+async def _vendor_balances() -> dict:
+    """ZH: 向廠商即時查每個帳號現在的點數，{email 小寫: 點數}。唯讀。
+
+    @node job-scheduler/app/services/myai_sync.py::_vendor_balances
+    """
+    return {(r.get("email") or "").lower(): r["points"]
+            for r in parse_xlsx(await fetch_export_bytes())}
+
+
+# ZH: 送出後查餘額的次數與間隔。實測廠商是當下入帳，多查兩次是防它偶爾慢半拍。
+SETTLE_TRIES = 3
+SETTLE_PAUSE_SECONDS = 2.0
+
+
+async def _settle(before: dict, rows: list[dict], direction: int) -> tuple:
+    """
+    ZH: 送出之後，用**廠商的實際餘額**判斷點數動了沒有。direction：+1 轉出、-1 回收。
+
+    ZH: 回 (狀態, 送出後的餘額)：
+          moved   — 名單上每個人都動了
+          none    — 沒有人動、管理帳號也沒動 → 確定沒發生
+          unclear — 只有部分人動、或查不到餘額 → 要人工對帳
+    ZH: 轉出只要求「變多」，不要求剛好等於 —— 對方可能同時在用。
+        回收要求至少少了那麼多：只看「變少」的話，剛好在用的人會被誤認成已回收。
+
+    @node job-scheduler/app/services/myai_sync.py::_settle
+    """
+    source = (settings.MYAI_ADMIN_EMAIL or "").strip().lower()
+    want = {(r.get("email") or "").strip().lower(): int(r.get("points") or 0) for r in rows}
+    after, moved = {}, []
+    for i in range(SETTLE_TRIES):
+        if i:
+            await asyncio.sleep(SETTLE_PAUSE_SECONDS)
+        try:
+            after = await _vendor_balances()
+        except (MyaiSyncError, httpx.HTTPError) as e:
+            logger.warning("MYAI 送出後查餘額失敗：%s", e)
+            after = {}
+            continue
+        moved = [e for e, pts in want.items() if e in after and (
+            after[e] > before[e] if direction > 0 else after[e] <= before[e] - pts)]
+        if len(moved) == len(want):
+            return "moved", after
+    if after and not moved and source in before and after.get(source) == before[source]:
+        return "none", after
+    return "unclear", after
+
+
+async def _balances_before(rows: list[dict], nothing_done: str) -> dict:
+    """ZH: 送出前的餘額。查不到、或名單上有廠商那邊不存在的人就中止 —— 事後會無從核對。
+
+    @node job-scheduler/app/services/myai_sync.py::_balances_before
+    """
+    before = await _vendor_balances()
+    missing = [r["email"] for r in rows if (r["email"] or "").strip().lower() not in before]
+    if missing:
+        raise MyaiSyncError(f"廠商的使用者清單裡沒有 {'、'.join(missing[:5])} —— 已中止，{nothing_done}")
+    return before
 
 
 async def register_batch(rows: list[dict]) -> dict:
@@ -1048,7 +1199,8 @@ async def register_batch(rows: list[dict]) -> dict:
     # ZH: 第二段 —— 把預覽頁回吐的值原樣送回去確認。
     #     刻意用**廠商回吐的值**而不是我們手上的原值：如果他做了正規化
     #     （去空白、轉小寫…），照他的送回去才不會又觸發一次解析差異。
-    body = _urlencoded(echoed, fields)
+    body = _confirm_body(r.text, REGISTER_BATCH_CHECK_PATH, REGISTER_CONFIRM_PATH,
+                         "未建立任何帳號")
 
     async def _confirm(client):
         """@node job-scheduler/app/services/myai_sync.py::register_batch.<nested>._confirm"""
@@ -1241,24 +1393,27 @@ async def transfer_credit_batch(rows: list[dict], confirm_grant: bool = False) -
         raise MyaiSyncError(
             f"廠商預覽的轉點名單與送出的不符（送出 {sent}、解析 {got}）—— 已中止，未轉出任何點數")
 
-    body = _urlencoded(echoed, fields)
+    body = _confirm_body(r.text, TRANSFER_BATCH_CHECK_PATH, TRANSFER_CONFIRM_PATH,
+                         "未轉出任何點數")
+    before = await _balances_before(rows, "未轉出任何點數")
+    reply = await _confirm_once(
+        TRANSFER_CONFIRM_PATH,
+        settings.MYAI_BASE_URL.rstrip("/") + TRANSFER_BATCH_CHECK_PATH, body, _valid)
 
-    async def _confirm(client):
-        """@node job-scheduler/app/services/myai_sync.py::transfer_credit_batch.<nested>._confirm"""
-        return await client.post(
-            TRANSFER_CONFIRM_PATH, content=body,
-            headers={"Content-Type": "application/x-www-form-urlencoded",
-                     "Referer": settings.MYAI_BASE_URL.rstrip("/") + TRANSFER_BATCH_CHECK_PATH},
-        )
-
-    r2 = await _session_request(_confirm, _valid)
-    ok = _valid(r2)
-    if not ok:
-        logger.error("MYAI 轉點第二段失敗（回應 %s）—— **不重試**，"
-                     "點數可能已轉出，請人工到廠商後台對帳", r2.status_code)
+    # ZH: 🔴 成功與否看**廠商的餘額**，不看 HTTP 200。廠商不處理時一樣回 200 ——
+    #     2026-12-29 四筆轉點都記成「完成」，實際上沒有任何一點入帳。
+    state, after = await _settle(before, rows, +1)
+    if state == "none":
+        logger.error("MYAI 轉點沒有入帳（%d 個帳號、%d 點），餘額都沒變。廠商回應：%s",
+                     len(echoed), total, reply)
+        raise MyaiSyncError("廠商沒有入帳：送出後對方與管理帳號的點數都沒有變，點數沒有轉出")
+    ok = state == "moved"
+    if ok:
+        logger.warning("MYAI 轉點完成（已核對餘額）：%d 個帳號、合計 %d 點", len(echoed), total)
     else:
-        logger.warning("MYAI 轉點完成：%d 個帳號、合計 %d 點", len(echoed), total)
-    return {"ok": ok, "granted": ok, "count": len(echoed), "points": total}
+        logger.error("MYAI 轉點結果不明 —— **不重試**，點數可能已轉出，"
+                     "請人工到廠商後台對帳。廠商回應：%s", reply)
+    return {"ok": ok, "granted": ok, "count": len(echoed), "points": total, "balances": after}
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -1281,7 +1436,7 @@ GET_CREDIT_BATCH_PATH = "/mcu/gt_sdk/admin_168/user/get_credit_batch"
 GET_CREDIT_CHECK_PATH = "/mcu/gt_sdk/admin_168/user/get_credit_batch_check"
 # ZH: 🔴 第二段是 `_info` 不是 `_result`（與轉出**不**對稱）。2026-10-30 上線前只送第一段、
 #     從預覽頁的 <form action="get_credit_batch_info"> 讀到的；原本照轉出的命名推成 `_result`，
-#     是錯的。現在第二段送出前會再核對一次預覽頁的 action（見 _reclaim_form_action），
+#     是錯的。現在第二段送出前會再核對一次預覽頁的 action（見 _confirm_body），
 #     廠商哪天改了，停在第二段之前。
 GET_CREDIT_CONFIRM_PATH = "/mcu/gt_sdk/admin_168/user/get_credit_batch_info"
 
@@ -1326,24 +1481,6 @@ def _echoed_groups(html: str) -> dict:
             r'<input[^>]*\bname="([A-Za-z_]\w*)\[\]"[^>]*\bvalue="([^"]*)"', html, re.I):
         out.setdefault(name, []).append(_html.unescape(value))
     return out
-
-
-def _reclaim_form_action(html: str) -> str:
-    """ZH: 預覽頁上「確定回收」那個表單要送去哪裡（解析成絕對路徑）。
-
-    ZH: 找的是**含回吐欄位**（`name="xxx[]"`）的那個 form —— 頁首還有一個搜尋用的 form，
-        不能拿第一個就用。找不到就回空字串，由呼叫端中止。
-
-    @node job-scheduler/app/services/myai_sync.py::_reclaim_form_action
-    """
-    from urllib.parse import urljoin
-    for attrs, body in re.findall(r"<form\b([^>]*)>(.*?)</form>", html, re.I | re.S):
-        if not re.search(r'name="[A-Za-z_]\w*\[\]"', body):
-            continue
-        m = re.search(r'\baction="([^"]*)"', attrs, re.I)
-        if m:
-            return urljoin(GET_CREDIT_CHECK_PATH, m.group(1).strip())
-    return ""
 
 
 def _reclaim_echo_rows(html: str, sent: list) -> tuple:
@@ -1427,32 +1564,29 @@ async def reclaim_credit_batch(rows: list[dict], confirm_reclaim: bool = False) 
     if not _valid(r):
         raise MyaiSyncError(f"回收預覽回應 {r.status_code}")
 
-    fields, echoed = _reclaim_echo_rows(r.text, rows)
+    _, echoed = _reclaim_echo_rows(r.text, rows)
     # ZH: 🔴 預覽頁說要送去哪，就核對是不是我們要送的那一支 —— 不一致就停。
     #     這一條是因為上線前把第二段的路徑猜錯過（見 GET_CREDIT_CONFIRM_PATH）。
-    action = _reclaim_form_action(r.text)
-    if action != GET_CREDIT_CONFIRM_PATH:
-        raise MyaiSyncError(
-            f"廠商回收預覽頁的確認表單送往「{action or '（找不到）'}」，"
-            f"不是預期的 {GET_CREDIT_CONFIRM_PATH} —— 已中止，未扣任何點數")
-    enc = _urlencoded(echoed, fields)
+    enc = _confirm_body(r.text, GET_CREDIT_CHECK_PATH, GET_CREDIT_CONFIRM_PATH,
+                        "未扣任何點數")
+    before = await _balances_before(rows, "未扣任何點數")
+    reply = await _confirm_once(
+        GET_CREDIT_CONFIRM_PATH,
+        settings.MYAI_BASE_URL.rstrip("/") + GET_CREDIT_CHECK_PATH, enc, _valid)
 
-    async def _confirm(client):
-        """@node job-scheduler/app/services/myai_sync.py::reclaim_credit_batch.<nested>._confirm"""
-        return await client.post(
-            GET_CREDIT_CONFIRM_PATH, content=enc,
-            headers={"Content-Type": "application/x-www-form-urlencoded",
-                     "Referer": settings.MYAI_BASE_URL.rstrip("/") + GET_CREDIT_CHECK_PATH},
-        )
-
-    r2 = await _session_request(_confirm, _valid)
-    ok = _valid(r2)
-    if not ok:
-        logger.error("MYAI 回收第二段失敗（回應 %s）—— **不重試**，"
-                     "點數可能已經扣了，請人工到廠商後台對帳", r2.status_code)
+    # ZH: 與轉出同一個判準：看廠商的餘額，不看 HTTP 200。
+    state, after = await _settle(before, rows, -1)
+    if state == "none":
+        logger.error("MYAI 回收沒有生效（%d 個帳號、%d 點），餘額都沒變。廠商回應：%s",
+                     len(echoed), total, reply)
+        raise MyaiSyncError("廠商沒有執行回收：送出後對方與管理帳號的點數都沒有變，點數沒有收回")
+    ok = state == "moved"
+    if ok:
+        logger.warning("MYAI 回收完成（已核對餘額）：%d 個帳號、合計 %d 點", len(echoed), total)
     else:
-        logger.warning("MYAI 回收完成：%d 個帳號、合計 %d 點", len(echoed), total)
-    return {"ok": ok, "reclaimed": ok, "count": len(echoed), "points": total}
+        logger.error("MYAI 回收結果不明 —— **不重試**，點數可能已經扣了，"
+                     "請人工到廠商後台對帳。廠商回應：%s", reply)
+    return {"ok": ok, "reclaimed": ok, "count": len(echoed), "points": total, "balances": after}
 
 
 def reclaim_targets(db: Session, target: int) -> list[dict]:
@@ -1941,9 +2075,14 @@ async def grant_points(db: Session, user, points: int, admin_id: str,
         logger.error("MYAI 個別加點狀態未知 %s —— 點數可能已轉出，請到廠商後台對帳", email)
         return {"status": "unknown", "email": email, "points": points,
                 "before": before}
+    # ZH: 本地的點數馬上更新成廠商的實際餘額 —— 不然管理者按完看到的還是舊數字，
+    #     會以為沒成功再按一次，而加點按兩次就是發兩次。
+    after = (res.get("balances") or {}).get(email.lower(), before + points)
+    row.points = after
+    db.commit()
     logger.info("MYAI 個別加點完成 %s：+%d 點", email, points)
     return {"status": "done", "email": email, "points": points,
-            "before": before, "after": before + points}
+            "before": before, "after": after}
 
 
 def _nickname_for(user) -> str:

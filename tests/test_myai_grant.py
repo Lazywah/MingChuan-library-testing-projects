@@ -144,8 +144,9 @@ def test_transfer_aborts_when_points_differ(monkeypatch):
     assert len(calls) == 1
 
 
-def test_transfer_confirms_when_reconciled(monkeypatch):
+def test_transfer_confirms_when_reconciled(monkeypatch, vendor_balances):
     """ZH: 對得上就送第二段。"""
+    vendor_balances({"a@example.com": 0}, {"a@example.com": 1})
     calls = _stub_session(monkeypatch, [FakeResponse(TRANSFER_PREVIEW),
                                         FakeResponse("<html>完成</html>")])
     res = asyncio.run(M.transfer_credit_batch(
