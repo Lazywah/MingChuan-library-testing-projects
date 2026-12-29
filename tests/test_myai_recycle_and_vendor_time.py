@@ -111,8 +111,8 @@ async def test_sync_asks_the_vendor_up_to_the_local_date(db, monkeypatch):
 
     async def fake_fetch(start, end):
         asked.append((start, end))
-        return "<html><body><table></table></body></html>"   # ZH: 沒有交易的那種頁面
+        return ["<html><body><table></table></body></html>"]   # ZH: 沒有交易的那種頁面
 
-    monkeypatch.setattr(M, "fetch_transactions_html", fake_fetch)
+    monkeypatch.setattr(M, "fetch_transaction_pages", fake_fetch)
     await M.sync_transactions(db, days=3)
     assert asked[0][1] == M.vendor_now().strftime("%Y-%m-%d")

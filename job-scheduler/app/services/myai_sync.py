@@ -522,15 +522,18 @@ def _to_int(s: str) -> int:
         return 0
 
 
-def parse_transactions(html: str) -> list[dict]:
+def parse_transactions(*pages: str) -> list[dict]:
     """ZH: 解析交易日誌 HTML → list[dict]（**不取 IP**）。支援兩種版型：
            v2 表格版（2026-08 廠商改版後的 <table>）優先，解不出來才退回 v1 的 kbx-grid。
            保留舊版是因為廠商回退或別的分頁沿用舊版時不該又壞一次。
+
+    ZH: 🔴 分頁時要**一次把所有頁傳進來**：同鍵的列靠「第幾次出現」區分，
+        一頁一頁分開解，跨頁的那一組會各自從 1 數起而撞鍵、少算一筆。
        EN: dual-layout parser. Table layout first, kbx-grid as fallback. No IP stored.
 
     @node job-scheduler/app/services/myai_sync.py::parse_transactions
     """
-    rows = _parse_tx_table(html) or _parse_tx_kbx(html)
+    rows = [r for html in pages for r in (_parse_tx_table(html) or _parse_tx_kbx(html))]
     return _disambiguate_keys(rows)
 
 
@@ -737,15 +740,19 @@ def _tx_logged_in(r) -> bool:
     return ("交易紀錄" in t) or ("備註" in t)
 
 
-async def fetch_transactions_html(date_start: str, date_end: str) -> str:
-    """ZH: GET admin 交易日誌(日期範圍) → 回 HTML（session 快取，失效才登入）。唯讀。
-       EN: GET the admin transaction log reusing the cached session. Read-only.
+async def _fetch_tx_page(date_start: str, date_end: str, page: int) -> str:
+    """ZH: GET admin 交易日誌的其中一頁 → 回 HTML（session 快取，失效才登入）。唯讀。
+       EN: GET one page of the admin transaction log reusing the cached session.
 
-    @node job-scheduler/app/services/myai_sync.py::fetch_transactions_html
+    @node job-scheduler/app/services/myai_sync.py::_fetch_tx_page
     """
+    params = {"date_start": date_start, "date_end": date_end}
+    if page > 1:
+        params["page"] = page
+
     async def _do(client):
-        """@node job-scheduler/app/services/myai_sync.py::fetch_transactions_html.<nested@392>._do"""
-        return await client.get(ADMIN_TX_PATH, params={"date_start": date_start, "date_end": date_end})
+        """@node job-scheduler/app/services/myai_sync.py::_fetch_tx_page.<nested>._do"""
+        return await client.get(ADMIN_TX_PATH, params=params)
 
     r = await _session_request(_do, _tx_logged_in)
     if r.status_code != 200:
@@ -753,6 +760,61 @@ async def fetch_transactions_html(date_start: str, date_end: str) -> str:
     if not _tx_logged_in(r):
         raise MyaiSyncError("交易日誌非預期內容（多半被導回登入頁，請確認 .env）")
     return r.text
+
+
+def _tx_total(html: str):
+    """ZH: 分頁列上的「共 N 筆」；沒有分頁（一頁就放得下）回 None。
+
+    ZH: 🔴 有下一頁的連結卻讀不出總筆數 → 拋錯。當成「只有一頁」的話會靜靜漏資料。
+
+    @node job-scheduler/app/services/myai_sync.py::_tx_total
+    """
+    from lxml import html as lxml_html
+    try:
+        doc = lxml_html.fromstring(html)
+    except Exception as e:  # noqa: BLE001
+        raise MyaiSyncError(f"交易日誌頁面解不開（長度 {len(html or '')}）：{e}") from e
+    info = " ".join(n.text_content() for n in doc.xpath('//*[contains(@class,"gtpg-info")]'))
+    m = re.search(r"共\s*([\d,]+)\s*筆", info)
+    if m:
+        return int(m.group(1).replace(",", ""))
+    if doc.xpath('//a[contains(@href,"transaction?") and contains(@href,"page=")]'):
+        raise MyaiSyncError("交易日誌有分頁但讀不出總筆數，廠商版型可能又改了")
+    return None
+
+
+# ZH: 讀到一半有新交易進來就整批重讀，最多幾輪。
+TX_READ_TRIES = 3
+
+
+async def fetch_transaction_pages(date_start: str, date_end: str) -> list[str]:
+    """
+    ZH: 抓交易日誌（日期範圍）的**每一頁**。廠商 2026-12-27 起一頁最多 100 筆。
+
+    ZH: 🔴 頁數用「共 N 筆」算，不能「讀到空的為止」—— 超過最後一頁時，
+        廠商會重複回最後一頁，永遠讀不到空的。
+    ZH: 🔴 每一頁的總筆數都要跟第一頁相同。新的在最前面，讀到一半多一筆，
+        後面整批往後推一格 —— 同一筆會在兩頁各出現一次，被當成兩筆存進去。
+
+    @node job-scheduler/app/services/myai_sync.py::fetch_transaction_pages
+    """
+    for _ in range(TX_READ_TRIES):
+        pages = [await _fetch_tx_page(date_start, date_end, 1)]
+        total = _tx_total(pages[0])
+        if total is None:
+            return pages
+        size = tx_row_count(pages[0])
+        if total and not size:
+            raise MyaiSyncError(f"交易日誌寫共 {total} 筆，第一頁卻沒有任何一列")
+        steady = True
+        for page in range(2, -(-total // size) + 1 if size else 2):
+            pages.append(await _fetch_tx_page(date_start, date_end, page))
+            if _tx_total(pages[-1]) != total:
+                steady = False
+                break
+        if steady and sum(tx_row_count(p) for p in pages) == total:
+            return pages
+    raise MyaiSyncError(f"交易日誌連續 {TX_READ_TRIES} 輪都讀不完整（讀取途中筆數一直在變），下一輪再同步")
 
 
 async def sync_transactions(db: Session, days: int = 90) -> dict:
@@ -766,14 +828,14 @@ async def sync_transactions(db: Session, days: int = 90) -> dict:
     #     台灣 00:00–08:00 時「到哪天」還停在昨天，當天凌晨的交易要等到 8 點後才抓得進來。
     end = vendor_now()
     start = end - timedelta(days=days)
-    html = await fetch_transactions_html(start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
-    rows = parse_transactions(html)
+    pages = await fetch_transaction_pages(start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
+    rows = parse_transactions(*pages)
     # ZH: ⚠ 這一段是這次事故的直接教訓。
     #     2026-08 廠商把交易頁從 kbx-grid 改成 <table>，parser 一列都解不出來，
     #     但流程只印了 fetched=0——讀起來就像「沒有新資料」，而暑假期間那完全合理，
     #     於是同步靜靜死了 29 天、漏掉 201 筆，沒有任何人發現。
     #     所以：頁面上明明有列、卻一列都解不出來，必須**當成錯誤**，不能當成沒資料。
-    seen = tx_row_count(html)
+    seen = sum(tx_row_count(p) for p in pages)
     if seen and not rows:
         raise MyaiSyncError(
             f"交易日誌解析失敗：頁面有 {seen} 列但解出 0 筆，廠商版型可能又改了"
@@ -806,6 +868,9 @@ async def sync_transactions(db: Session, days: int = 90) -> dict:
     #     （供低點數提醒即時判斷）；只更新本窗口有活動的人，其餘維持不變。
     bal_updated = _refresh_points_from_tx(db, rows)
 
+    if len(rows) < seen:
+        logger.error("MYAI 交易日誌有 %d 列解不出來（頁面 %d 列、解出 %d 筆）",
+                     seen - len(rows), seen, len(rows))
     logger.info("MYAI tx-sync: fetched=%d created=%d reclassified=%d bal_updated=%d (days=%d)",
                 len(rows), created, reclassified, bal_updated, days)
     return {"status": "ok", "fetched": len(rows), "created": created,
