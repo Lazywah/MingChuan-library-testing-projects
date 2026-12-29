@@ -36,7 +36,7 @@ from ..auth import (authenticate_user, cookie_name_for, create_access_token, exp
                     get_current_user, is_expired, require_admin, require_role)
 from ..config import mock_login_allowed
 from ..database import get_db
-from ..services import email_service
+from ..services import email_service, login_guard
 from ..rate_limit import limiter
 
 import logging
@@ -125,6 +125,16 @@ async def login(
 
     @node job-scheduler/app/routers/auth.py::login
     """
+    # ZH: 暫停中連密碼都不比對 —— 比對了再擋，回應的差別會洩漏「這次猜對了」。
+    wait = login_guard.paused_seconds(form_data.username)
+    if wait:
+        mins = -(-wait // 60)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"ZH: 這個帳號連續輸錯太多次，密碼登入暫停中，請 {mins} 分鐘後再試 | "
+                   f"EN: Too many failed attempts. Password sign-in is paused; try again in {mins} min",
+            headers={"Retry-After": str(wait)},
+        )
     user = authenticate_user(db, form_data.username, form_data.password)
     
     # ZH: 嘗試 SSO 快速驗證 (依據 Mock 配置匹配密碼，若未設密碼預設與學號同) | EN: Try seamless SSO auth
@@ -180,11 +190,13 @@ async def login(
                 and is_expired(_u)):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                                 detail=expired_detail(_u))
+        login_guard.record_failure(form_data.username, _u)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="ZH: 帳號或密碼錯誤 | EN: Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    login_guard.record_success(form_data.username)
 
     # ZH: 記錄上線狀態與次數 | EN: Record online status and login count
     # v2.1 在線狀態修正：online_status 已 deprecated（由 admin 端依 last_activity 動態計算）

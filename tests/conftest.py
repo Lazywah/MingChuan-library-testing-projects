@@ -200,6 +200,15 @@ def client(db_engine):
 # ── Helper factories ───────────────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
+def fresh_login_guard():
+    """ZH: 登入失敗的計數在記憶體裡 —— 不清掉的話，前一支測試的失敗會算到下一支頭上。"""
+    from app.services import login_guard
+    login_guard._fails.clear()
+    login_guard._recent.clear()
+    login_guard._burst_alerted_at = None
+
+
+@pytest.fixture(autouse=True)
 def gpu_open_for_tests(db):
     """ZH: v4.39 起 GPU 功能依身分開放，而**預設學生不能用**（擁有者 2026-10-06）。
 

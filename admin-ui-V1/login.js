@@ -127,7 +127,10 @@
             if (!r.ok) {
                 // ZH: 帳號錯與密碼錯**講同一句話** —— 分開講等於告訴外面
                 //     「這個帳號存在」，那是可以拿來列舉帳號的。
-                showError(T('adm_login_fail', '登入失敗，請檢查帳號密碼。'));
+                // ZH: 429 要分開講 —— 暫停期間密碼打對也進不來，叫他檢查密碼是送錯方向。
+                showError(r.status === 429
+                    ? T('adm_login_paused', '輸錯太多次，密碼登入暫停中，請 15 分鐘後再試。')
+                    : T('adm_login_fail', '登入失敗，請檢查帳號密碼。'));
                 btn.disabled = false;
                 return;
             }

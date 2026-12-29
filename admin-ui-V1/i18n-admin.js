@@ -33,6 +33,7 @@
         adm_login_sub: '這裡是平台的管理介面。學生請從一般入口登入。',
         adm_login_submit: '登入',
         adm_login_fail: '登入失敗，請檢查帳號密碼。',
+        adm_login_paused: '輸錯太多次，密碼登入暫停中，請 15 分鐘後再試。',
         adm_login_not_admin: '這個帳號不是管理員。',
         adm_login_offline: '連不上伺服器，請確認服務是否啟動。',
 
@@ -907,6 +908,7 @@
         adm_login_sub: 'This is the platform admin console. Students, please use the main entrance.',
         adm_login_submit: 'Sign in',
         adm_login_fail: 'Sign-in failed. Check your username and password.',
+        adm_login_paused: 'Too many failed attempts. Password sign-in is paused; try again in 15 minutes.',
         adm_login_not_admin: 'That account is not an administrator.',
         adm_login_offline: 'Cannot reach the server. Check that the service is running.',
 
